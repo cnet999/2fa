@@ -47,12 +47,20 @@ export function getKeyGeneratorToolCode() {
       const key = generateRandomBase32Key(currentKeyLength);
       document.getElementById('generatedKeyText').textContent = key;
       document.getElementById('keyResultSection').style.display = 'block';
-      showCenterToast('✅', '密钥生成成功');
+      showCenterToast('✅', t('toolKeyGenerated'));
     }
 
     function generateRandomBase32Key(length) {
       const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
       let result = '';
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        const randomBytes = new Uint8Array(length);
+        crypto.getRandomValues(randomBytes);
+        for (let i = 0; i < length; i++) {
+          result += chars.charAt(randomBytes[i] & 31);
+        }
+        return result;
+      }
       for (let i = 0; i < length; i++) {
         result += chars.charAt(Math.floor(Math.random() * chars.length));
       }
@@ -62,15 +70,15 @@ export function getKeyGeneratorToolCode() {
     async function copyGeneratedKey() {
       const key = document.getElementById('generatedKeyText').textContent;
       if (!key) {
-        showCenterToast('❌', '没有可复制的密钥');
+        showCenterToast('❌', t('toolNoKeyToCopy'));
         return;
       }
 
       try {
         await navigator.clipboard.writeText(key);
-        showCenterToast('✅', '密钥已复制到剪贴板');
+        showCenterToast('✅', t('toolKeyCopied'));
       } catch (error) {
-        showCenterToast('❌', '复制失败');
+        showCenterToast('❌', t('copyFailed'));
       }
     }
 

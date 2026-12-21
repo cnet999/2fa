@@ -4,9 +4,11 @@
  */
 
 import { createErrorResponse } from './response.js';
-import { checkRateLimit, createRateLimitResponse, getClientIdentifier, RATE_LIMIT_PRESETS } from './rateLimit.js';
+import { getLanguageHeaders, localizeResponseData } from './i18n.js';
+import { checkRateLimit, scopedRateLimitKey, createRateLimitResponse, getClientIdentifier, RATE_LIMIT_PRESETS } from './rateLimit.js';
 import { getAllowedOrigin, getSecurityHeaders } from './security.js';
 import { getLogger } from './logger.js';
+import { KV_SETTINGS_KEY, sanitizeLanguage, VALID_LANGUAGES } from './settings.js';
 import {
 	ValidationError,
 	AuthenticationError,
@@ -28,7 +30,6 @@ const COOKIE_NAME = 'auth_token';
 // KV 存储键
 const KV_USER_PASSWORD_KEY = 'user_password';
 const KV_SETUP_COMPLETED_KEY = 'setup_completed';
-const KV_SETTINGS_KEY = 'settings';
 
 /**
  * 获取 JWT 过期天数（从 KV settings 读取）
@@ -70,13 +71,43 @@ async function getJwtRefreshThresholdDays(env) {
 const PASSWORD_MIN_LENGTH = 8;
 const PBKDF2_ITERATIONS = 100000; // PBKDF2 迭代次数
 
+function timingSafeEqualBytes(a, b) {
+	if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) {
+		return false;
+	}
+	if (typeof crypto?.subtle?.timingSafeEqual === 'function') {
+		return crypto.subtle.timingSafeEqual(a, b);
+	}
+	let diff = 0;
+	for (let i = 0; i < a.length; i += 1) {
+		diff |= a[i] ^ b[i];
+	}
+	return diff === 0;
+}
+
+async function parseJsonObjectBody(request) {
+	let body;
+	try {
+		body = await request.json();
+	} catch (error) {
+		if (error?.name === 'SyntaxError') {
+			throw new ValidationError('无效的 JSON 格式');
+		}
+		throw error;
+	}
+	if (!body || typeof body !== 'object' || Array.isArray(body)) {
+		throw new ValidationError('请求体必须是 JSON 对象');
+	}
+	return body;
+}
+
 /**
  * 验证密码强度
  * @param {string} password - 密码
  * @returns {Object} { valid: boolean, message: string }
  */
 export function validatePasswordStrength(password) {
-	if (!password || password.length < PASSWORD_MIN_LENGTH) {
+	if (typeof password !== 'string' || password.length < PASSWORD_MIN_LENGTH) {
 		return {
 			valid: false,
 			message: `密码长度至少为 ${PASSWORD_MIN_LENGTH} 位`,
@@ -157,14 +188,18 @@ export async function hashPassword(password) {
  */
 export async function verifyPassword(password, storedHash, env = null) {
 	try {
+		if (typeof password !== 'string' || typeof storedHash !== 'string') {
+			return false;
+		}
 		// 分离盐值和哈希值
 		const [saltB64, hashB64] = storedHash.split('$');
 		if (!saltB64 || !hashB64) {
 			return false;
 		}
 
-		// 解码盐值
+		// 解码盐值与存储哈希
 		const salt = Uint8Array.from(atob(saltB64), (c) => c.charCodeAt(0));
+		const storedHashBytes = Uint8Array.from(atob(hashB64), (c) => c.charCodeAt(0));
 
 		// 将密码转换为 ArrayBuffer
 		const encoder = new TextEncoder();
@@ -185,11 +220,8 @@ export async function verifyPassword(password, storedHash, env = null) {
 			256,
 		);
 
-		// 将计算的哈希值转换为 Base64
-		const calculatedHashB64 = btoa(String.fromCharCode(...new Uint8Array(hashBuffer)));
-
-		// 比较哈希值
-		return calculatedHashB64 === hashB64;
+		// 常量时间比较原始哈希字节
+		return timingSafeEqualBytes(new Uint8Array(hashBuffer), storedHashBytes);
 	} catch (error) {
 		if (env) {
 			const logger = getLogger(env);
@@ -556,7 +588,7 @@ export async function handleFirstTimeSetup(request, env) {
 	try {
 		// 🛡️ Rate Limiting: 防止暴力破解
 		const clientIP = getClientIdentifier(request, 'ip');
-		const rateLimitInfo = await checkRateLimit(clientIP, env, RATE_LIMIT_PRESETS.login);
+		const rateLimitInfo = await checkRateLimit(scopedRateLimitKey('setup', clientIP), env, RATE_LIMIT_PRESETS.login);
 
 		if (!rateLimitInfo.allowed) {
 			logger.warn('首次设置速率限制超出', {
@@ -567,12 +599,12 @@ export async function handleFirstTimeSetup(request, env) {
 			return createRateLimitResponse(rateLimitInfo, request);
 		}
 
-		const { password, confirmPassword } = await request.json();
+		const { password, confirmPassword, language } = await parseJsonObjectBody(request);
 
 		// 验证密码
-		if (!password || !confirmPassword) {
+		if (typeof password !== 'string' || typeof confirmPassword !== 'string' || !password || !confirmPassword) {
 			throw new ValidationError('请提供密码和确认密码', {
-				missing: !password ? 'password' : 'confirmPassword',
+				missing: typeof password !== 'string' || !password ? 'password' : 'confirmPassword',
 			});
 		}
 
@@ -600,8 +632,21 @@ export async function handleFirstTimeSetup(request, env) {
 			});
 		}
 
+		if (language !== undefined && (typeof language !== 'string' || !VALID_LANGUAGES.includes(language.trim()))) {
+			throw new ValidationError('无效的语言设置', {
+				field: 'language',
+				allowedValues: VALID_LANGUAGES,
+			});
+		}
+
 		// 加密密码（内部会再次验证密码强度）
 		const passwordHash = await hashPassword(password);
+
+		// 先保存语言，确保设置写入失败时仍可重试首次设置；旧客户端不修改已有偏好。
+		if (language !== undefined) {
+			const { saveSetupLanguageSettings } = await import('../storage/secrets-store.js');
+			await saveSetupLanguageSettings(env, sanitizeLanguage(language));
+		}
 
 		// 存储到 KV
 		await env.SECRETS_KV.put(KV_USER_PASSWORD_KEY, passwordHash);
@@ -629,17 +674,23 @@ export async function handleFirstTimeSetup(request, env) {
 		const securityHeaders = getSecurityHeaders(request);
 
 		return new Response(
-			JSON.stringify({
-				success: true,
-				message: '密码设置成功，已自动登录',
-				expiresAt: expiryDate.toISOString(),
-				expiresIn: `${jwtExpiryDays}天`,
-			}),
+			JSON.stringify(
+				localizeResponseData(
+					{
+						success: true,
+						message: '密码设置成功，已自动登录',
+						expiresAt: expiryDate.toISOString(),
+						expiresIn: `${jwtExpiryDays}天`,
+					},
+					request,
+				),
+			),
 			{
 				status: 200,
 				headers: {
 					...securityHeaders,
 					'Content-Type': 'application/json',
+					...getLanguageHeaders(request),
 					'Set-Cookie': createSetCookieHeader(jwtToken, jwtExpiryDays * 24 * 60 * 60),
 					'X-RateLimit-Limit': rateLimitInfo.limit.toString(),
 					'X-RateLimit-Remaining': rateLimitInfo.remaining.toString(),
@@ -689,7 +740,7 @@ export async function handleLogin(request, env) {
 	try {
 		// 🛡️ Rate Limiting: 防止暴力破解
 		const clientIP = getClientIdentifier(request, 'ip');
-		const rateLimitInfo = await checkRateLimit(clientIP, env, RATE_LIMIT_PRESETS.login);
+		const rateLimitInfo = await checkRateLimit(scopedRateLimitKey('login', clientIP), env, RATE_LIMIT_PRESETS.login);
 
 		if (!rateLimitInfo.allowed) {
 			logger.warn('登录速率限制超出', {
@@ -700,9 +751,9 @@ export async function handleLogin(request, env) {
 			return createRateLimitResponse(rateLimitInfo, request);
 		}
 
-		const { credential } = await request.json();
+		const { credential } = await parseJsonObjectBody(request);
 
-		if (!credential) {
+		if (typeof credential !== 'string' || !credential) {
 			throw new ValidationError('请提供密码', {
 				missing: 'credential',
 			});
@@ -748,18 +799,24 @@ export async function handleLogin(request, env) {
 		const securityHeaders = getSecurityHeaders(request);
 
 		return new Response(
-			JSON.stringify({
-				success: true,
-				message: '登录成功',
-				token: jwtToken, // 同时在响应 body 中返回 token（供测试和客户端使用）
-				expiresAt: expiryDate.toISOString(),
-				expiresIn: `${jwtExpiryDays}天`,
-			}),
+			JSON.stringify(
+				localizeResponseData(
+					{
+						success: true,
+						message: '登录成功',
+						token: jwtToken, // 同时在响应 body 中返回 token（供测试和客户端使用）
+						expiresAt: expiryDate.toISOString(),
+						expiresIn: `${jwtExpiryDays}天`,
+					},
+					request,
+				),
+			),
 			{
 				status: 200,
 				headers: {
 					...securityHeaders,
 					'Content-Type': 'application/json',
+					...getLanguageHeaders(request),
 					'Set-Cookie': createSetCookieHeader(jwtToken, jwtExpiryDays * 24 * 60 * 60),
 					'X-RateLimit-Limit': rateLimitInfo.limit.toString(),
 					'X-RateLimit-Remaining': rateLimitInfo.remaining.toString(),
@@ -856,18 +913,24 @@ export async function handleRefreshToken(request, env) {
 		const securityHeaders = getSecurityHeaders(request);
 
 		return new Response(
-			JSON.stringify({
-				success: true,
-				message: '令牌刷新成功',
-				token: newToken, // 同时在响应 body 中返回 token（供测试和客户端使用）
-				expiresAt: expiryDate.toISOString(),
-				expiresIn: `${jwtExpiryDays}天`,
-			}),
+			JSON.stringify(
+				localizeResponseData(
+					{
+						success: true,
+						message: '令牌刷新成功',
+						token: newToken, // 同时在响应 body 中返回 token（供测试和客户端使用）
+						expiresAt: expiryDate.toISOString(),
+						expiresIn: `${jwtExpiryDays}天`,
+					},
+					request,
+				),
+			),
 			{
 				status: 200,
 				headers: {
 					...securityHeaders, // 🔒 包含 CORS, CSP 等安全头
 					'Content-Type': 'application/json',
+					...getLanguageHeaders(request),
 					// 🍪 设置新的 HttpOnly Cookie
 					'Set-Cookie': createSetCookieHeader(newToken, jwtExpiryDays * 24 * 60 * 60),
 				},
@@ -912,7 +975,7 @@ export async function handleLogout(request, env) {
 	// 使用 sensitive 预设（10 次/分钟）—— 正常用户登出频率远低于此
 	if (env && env.SECRETS_KV) {
 		const clientIP = getClientIdentifier(request, 'ip');
-		const rateLimitInfo = await checkRateLimit(clientIP, env, RATE_LIMIT_PRESETS.sensitive);
+		const rateLimitInfo = await checkRateLimit(scopedRateLimitKey('logout', clientIP), env, RATE_LIMIT_PRESETS.sensitive);
 
 		if (!rateLimitInfo.allowed) {
 			return createRateLimitResponse(rateLimitInfo, request);
@@ -920,15 +983,21 @@ export async function handleLogout(request, env) {
 	}
 
 	return new Response(
-		JSON.stringify({
-			success: true,
-			message: '已退出登录',
-		}),
+		JSON.stringify(
+			localizeResponseData(
+				{
+					success: true,
+					message: '已退出登录',
+				},
+				request,
+			),
+		),
 		{
 			status: 200,
 			headers: {
 				...getSecurityHeaders(request),
 				'Content-Type': 'application/json',
+				...getLanguageHeaders(request),
 				'Cache-Control': 'no-store',
 				'Set-Cookie': createClearCookieHeader(),
 			},

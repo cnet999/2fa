@@ -49,6 +49,20 @@ const CONTENT_SECURITY_POLICY = [
 ].join('; ');
 
 /**
+ * 主页面和设置页的安全头
+ * 只禁止被其他网站嵌入（防点击劫持）和 MIME 嗅探。
+ * 不套用 API 的完整 CSP 和 Permissions-Policy：页面要请求 GitHub 检查新版本、用摄像头扫码。
+ * @returns {Object} 响应头
+ */
+export function getPageSecurityHeaders() {
+	return {
+		'Content-Security-Policy': "frame-ancestors 'none'",
+		'X-Frame-Options': 'DENY',
+		'X-Content-Type-Options': 'nosniff',
+	};
+}
+
+/**
  * 检查请求来源是否与当前 Host 同源
  * @param {string} origin - 请求的 Origin header
  * @param {Request} request - HTTP 请求对象
@@ -59,30 +73,48 @@ function isOriginAllowed(origin, request) {
 		return false;
 	}
 
-	// 获取当前请求的 Host
-	const host = request.headers.get('Host');
+	let requestUrl = null;
+	if (request.url) {
+		try {
+			requestUrl = new URL(request.url);
+		} catch {
+			requestUrl = null;
+		}
+	}
+
+	// 获取当前请求的 Host（优先 Host 头，回退 request.url.host）
+	const host = request.headers.get('Host') || requestUrl?.host;
 	if (!host) {
 		return false;
 	}
 
-	// 构建允许的来源列表（同源策略）
-	const allowedOrigins = [
-		`https://${host}`, // HTTPS（生产环境）
-		`http://${host}`, // HTTP（本地开发）
-	];
+	const isLocalHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host);
+
+	// 构建允许的来源列表（严格匹配协议，HTTPS 部署不接受明文 HTTP 来源）
+	const allowedOrigins = [`https://${host}`];
+	if (requestUrl?.protocol === 'http:' || isLocalHost) {
+		allowedOrigins.push(`http://${host}`);
+	}
 
 	// 检查 Origin 是否与当前 Host 同源
 	if (allowedOrigins.includes(origin)) {
 		return true;
 	}
 
-	// 额外兼容：localhost 的不同端口
-	// 例如：http://localhost:8787、http://localhost:3000
-	if (host.startsWith('localhost') || host.startsWith('127.0.0.1')) {
-		const originUrl = new URL(origin);
-		const hostWithoutPort = host.split(':')[0];
-		if (originUrl.hostname === hostWithoutPort || originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1') {
-			return true;
+	// 额外兼容：localhost / 127.0.0.1 / [::1] 的不同端口
+	// 例如：http://localhost:8787、http://localhost:3000、http://[::1]:3000
+	if (isLocalHost) {
+		try {
+			const originUrl = new URL(origin);
+			if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+				return false;
+			}
+			const originHostname = originUrl.hostname.toLowerCase();
+			if (originHostname === 'localhost' || originHostname === '127.0.0.1' || originHostname === '[::1]') {
+				return true;
+			}
+		} catch {
+			return false;
 		}
 	}
 
@@ -189,7 +221,7 @@ export function getCorsPreflightHeaders(request) {
 	return {
 		'Access-Control-Allow-Origin': allowedOrigin,
 		'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-		'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+		'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Language',
 		'Access-Control-Allow-Credentials': 'true', // 允许 Cookie
 		'Access-Control-Max-Age': '86400', // 预检缓存 24 小时
 		Vary: 'Origin',

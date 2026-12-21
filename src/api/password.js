@@ -3,7 +3,13 @@
  */
 
 import { createJsonResponse, createErrorResponse } from '../utils/response.js';
-import { checkRateLimit, createRateLimitResponse, getClientIdentifier, RATE_LIMIT_PRESETS } from '../utils/rateLimit.js';
+import {
+	checkRateLimit,
+	scopedRateLimitKey,
+	createRateLimitResponse,
+	getClientIdentifier,
+	RATE_LIMIT_PRESETS,
+} from '../utils/rateLimit.js';
 import { getLogger } from '../utils/logger.js';
 import { validatePasswordStrength, verifyPassword, hashPassword } from '../utils/auth.js';
 import { ValidationError, AuthenticationError, ConfigurationError, ErrorFactory, errorToResponse, logError } from '../utils/errors.js';
@@ -23,7 +29,7 @@ export async function handleChangePassword(request, env) {
 	try {
 		// 速率限制
 		const clientIP = getClientIdentifier(request, 'ip');
-		const rateLimitInfo = await checkRateLimit(clientIP, env, RATE_LIMIT_PRESETS.sensitive);
+		const rateLimitInfo = await checkRateLimit(scopedRateLimitKey('password', clientIP), env, RATE_LIMIT_PRESETS.sensitive);
 
 		if (!rateLimitInfo.allowed) {
 			logger.warn('修改密码速率限制超出', {
@@ -34,14 +40,36 @@ export async function handleChangePassword(request, env) {
 			return createRateLimitResponse(rateLimitInfo, request);
 		}
 
-		const { currentPassword, newPassword, confirmPassword } = await request.json();
+		let body;
+		try {
+			body = await request.json();
+		} catch (error) {
+			if (error?.name === 'SyntaxError') {
+				throw new ValidationError('无效的 JSON 格式');
+			}
+			throw error;
+		}
+		if (!body || typeof body !== 'object' || Array.isArray(body)) {
+			throw new ValidationError('请求体必须是 JSON 对象');
+		}
+
+		const { currentPassword, newPassword, confirmPassword } = body;
 
 		// 参数验证
-		if (!currentPassword || !newPassword || !confirmPassword) {
+		if (
+			typeof currentPassword !== 'string' ||
+			typeof newPassword !== 'string' ||
+			typeof confirmPassword !== 'string' ||
+			!currentPassword ||
+			!newPassword ||
+			!confirmPassword
+		) {
 			throw new ValidationError('请提供当前密码、新密码和确认密码', {
-				missing: [!currentPassword && 'currentPassword', !newPassword && 'newPassword', !confirmPassword && 'confirmPassword'].filter(
-					Boolean,
-				),
+				missing: [
+					(typeof currentPassword !== 'string' || !currentPassword) && 'currentPassword',
+					(typeof newPassword !== 'string' || !newPassword) && 'newPassword',
+					(typeof confirmPassword !== 'string' || !confirmPassword) && 'confirmPassword',
+				].filter(Boolean),
 			});
 		}
 

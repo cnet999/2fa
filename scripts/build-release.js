@@ -7,62 +7,50 @@
  * node scripts/build-release.js [--minify] [--output=dist/worker.js]
  */
 
-import { build } from 'esbuild';
+import { buildRuntime } from './build-runtime.js';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const rootDir = join(__dirname, '..');
 
-// 解析命令行参数
+// 解析命令行参数（--output 可以是相对仓库根目录的路径或绝对路径）
 const args = process.argv.slice(2);
 const shouldMinify = args.includes('--minify');
-const outputArg = args.find(arg => arg.startsWith('--output='));
-const outputPath = outputArg
-  ? join(rootDir, outputArg.split('=')[1])
-  : join(rootDir, 'dist', 'worker.js');
+const outputArg = args.find((arg) => arg.startsWith('--output='));
+const outputPath = outputArg ? resolve(rootDir, outputArg.slice('--output='.length)) : join(rootDir, 'dist', 'worker.js');
 
 console.log('🚀 开始构建 Release 版本...\n');
 
 async function buildRelease() {
-  try {
-    // 确保输出目录存在
-    const outputDir = dirname(outputPath);
-    if (!existsSync(outputDir)) {
-      mkdirSync(outputDir, { recursive: true });
-    }
+	try {
+		// 确保输出目录存在
+		const outputDir = dirname(outputPath);
+		if (!existsSync(outputDir)) {
+			mkdirSync(outputDir, { recursive: true });
+		}
 
-    // 读取 package.json 获取版本信息
-    const packageJson = JSON.parse(
-      readFileSync(join(rootDir, 'package.json'), 'utf-8')
-    );
+		// 读取 package.json 获取版本信息
+		const packageJson = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf-8'));
 
-    // 生成版本信息
-    const buildDate = new Date().toISOString();
-    const version = packageJson.version;
-    const serviceWorkerVersion = `v${version}-${buildDate.replace(/[^\d]/g, '').slice(0, 14)}`;
+		// 生成版本信息
+		const buildDate = new Date().toISOString();
+		const version = packageJson.version;
 
-    console.log('📦 项目信息：');
-    console.log(`   名称: ${packageJson.name}`);
-    console.log(`   版本: ${version}`);
-    console.log(`   构建时间: ${buildDate}\n`);
+		console.log('📦 项目信息：');
+		console.log(`   名称: ${packageJson.name}`);
+		console.log(`   版本: ${version}`);
+		console.log(`   构建时间: ${buildDate}\n`);
 
-    // 使用 esbuild 打包
-    console.log('⚙️  正在打包模块...');
-    const result = await build({
-      entryPoints: [join(rootDir, 'src', 'worker.js')],
-      bundle: true,
-      format: 'esm',
-      target: 'es2022',
-      platform: 'neutral',
-      mainFields: ['browser', 'module', 'main'],
-      outfile: outputPath,
-      minify: shouldMinify,
-      sourcemap: false,
-      banner: {
-        js: `/**
+		// The shared builder embeds globalThis.__BUILD_SW_VERSION__ and resolves
+		// mainFields: ['browser', 'module', 'main'] for every supported entry point.
+		const runtime = await buildRuntime({ rootDir, minify: shouldMinify });
+		const serviceWorkerVersion = runtime.buildId;
+		// The banner goes outside the hashed bundle, so the build identity does not
+		// change. scripts/publish-release.js checks its @version against the tag.
+		const banner = `/**
  * 2FA Manager - Cloudflare Worker (Release Build)
  *
  * @name ${packageJson.name}
@@ -74,45 +62,40 @@ async function buildRelease() {
  * This is a bundled release version for easy deployment.
  * For source code, visit: https://github.com/wuzf/2fa
  */
-`,
-      },
-      define: {
-        'process.env.VERSION': JSON.stringify(version),
-        'process.env.BUILD_DATE': JSON.stringify(buildDate),
-        'globalThis.__BUILD_SW_VERSION__': JSON.stringify(serviceWorkerVersion),
-      },
-      external: [],
-      logLevel: 'info',
-    });
+`;
+		writeFileSync(outputPath, banner + runtime.code, 'utf8');
 
-    // 获取文件大小
-    const outputContent = readFileSync(outputPath, 'utf-8');
-    const fileSizeKB = (Buffer.byteLength(outputContent, 'utf-8') / 1024).toFixed(2);
+		// 获取文件大小
+		const outputContent = readFileSync(outputPath, 'utf-8');
+		const fileSizeKB = (Buffer.byteLength(outputContent, 'utf-8') / 1024).toFixed(2);
 
-    console.log('\n✅ 构建成功！');
-    console.log(`   输出文件: ${outputPath}`);
-    console.log(`   文件大小: ${fileSizeKB} KB`);
-    console.log(`   压缩模式: ${shouldMinify ? '已启用' : '未启用'}`);
+		console.log('\n✅ 构建成功！');
+		console.log(`   输出文件: ${outputPath}`);
+		console.log(`   文件大小: ${fileSizeKB} KB`);
+		console.log(`   压缩模式: ${shouldMinify ? '已启用' : '未启用'}`);
 
-    // 生成元数据文件
-    const metadataPath = outputPath.replace('.js', '.metadata.json');
-    const metadata = {
-      name: packageJson.name,
-      version: version,
-      author: packageJson.author,
-      license: packageJson.license,
-      buildDate: buildDate,
-      minified: shouldMinify,
-      fileSizeKB: parseFloat(fileSizeKB),
-      repository: packageJson.repository?.url || 'https://github.com/wuzf/2fa',
-    };
+		// 生成元数据文件
+		const metadataPath = /\.c?m?js$/i.test(outputPath)
+			? outputPath.replace(/\.c?m?js$/i, '.metadata.json')
+			: `${outputPath}.metadata.json`;
+		const metadata = {
+			name: packageJson.name,
+			version: version,
+			author: packageJson.author,
+			license: packageJson.license,
+			buildDate: buildDate,
+			buildId: runtime.buildId,
+			minified: shouldMinify,
+			fileSizeKB: parseFloat(fileSizeKB),
+			repository: packageJson.repository?.url || 'https://github.com/wuzf/2fa',
+		};
 
-    writeFileSync(metadataPath, JSON.stringify(metadata, null, 2));
-    console.log(`   元数据文件: ${metadataPath}`);
+		writeFileSync(metadataPath, JSON.stringify(metadata, null, 2));
+		console.log(`   元数据文件: ${metadataPath}`);
 
-    // 生成部署说明
-    const readmePath = join(outputDir, 'DEPLOY.md');
-    const deployReadme = `# 2FA Manager - 部署说明
+		// 生成部署说明
+		const readmePath = join(outputDir, 'DEPLOY.md');
+		const deployReadme = `# 2FA Manager - 部署说明
 
 ## 📦 发布版本
 
@@ -146,9 +129,11 @@ wrangler deploy worker.js
 
 ## ⚙️ 配置环境变量
 
-部署后需要配置以下环境变量：
+首次部署后需要配置以下存储和环境变量。升级已有实例时，继续使用原 Worker、\`SECRETS_KV\` 绑定和 \`ENCRYPTION_KEY\`，无需创建新库或迁移数据。
 
 ### 1. 创建 KV Namespace
+
+仅首次部署且尚无账户库时创建；已有实例直接复用原 KV。
 
 \`\`\`bash
 wrangler kv namespace create SECRETS_KV
@@ -162,7 +147,13 @@ wrangler kv namespace create SECRETS_KV
 
 在 Worker 设置中绑定 KV：
 - Variable name: \`SECRETS_KV\`
-- KV namespace: 选择刚创建的 namespace
+- KV namespace: 首次部署选择刚创建的 namespace；升级时保留原 namespace
+
+### 2.5 同时修改的保护（Durable Object）
+
+仓库中的 \`wrangler.toml\` 还声明了 Durable Object \`SECRETS_STORE\`：读写密钥的请求都交给它依次处理，避免多台设备同时修改时互相覆盖。一键部署、Workers Builds 和 \`npm run deploy\` 会自动创建它。
+
+直接粘贴 \`worker.js\` 或不带配置执行 \`wrangler deploy worker.js\` 时不会创建这个绑定。账户功能可用，但多设备同时修改保护不可用。主题安装、发布和跨设备保存需要补齐此绑定。主题数据保存在 Durable Object，删除或迁移前须导出完整外观；账户备份不包含主题。
 
 ### 3. 配置密钥（推荐）
 
@@ -213,7 +204,7 @@ wrangler secret put ENCRYPTION_KEY
 ## 📚 更多信息
 
 - [项目主页](https://github.com/wuzf/2fa)
-- [完整文档](https://github.com/wuzf/2fa/blob/main/README.md)
+- [简体中文使用指南](https://github.com/wuzf/2fa/blob/main/docs/zh-CN/README.md)
 - [部署指南](https://github.com/wuzf/2fa/blob/main/docs/DEPLOYMENT.md)
 - [网盘备份配置指南](https://github.com/wuzf/2fa/blob/main/docs/CLOUD_DRIVE_SETUP.md)
 
@@ -224,19 +215,18 @@ ${JSON.stringify(metadata, null, 2)}
 \`\`\`
 `;
 
-    writeFileSync(readmePath, deployReadme);
-    console.log(`   部署说明: ${readmePath}`);
+		writeFileSync(readmePath, deployReadme);
+		console.log(`   部署说明: ${readmePath}`);
 
-    console.log('\n🎉 构建完成！\n');
-    console.log('📖 接下来的步骤：');
-    console.log('   1. 查看 dist/DEPLOY.md 了解部署说明');
-    console.log('   2. 将 dist/worker.js 部署到 Cloudflare Workers');
-    console.log('   3. 配置 KV namespace 和环境变量\n');
-
-  } catch (error) {
-    console.error('\n❌ 构建失败：', error);
-    process.exit(1);
-  }
+		console.log('\n🎉 构建完成！\n');
+		console.log('📖 接下来的步骤：');
+		console.log('   1. 查看 dist/DEPLOY.md 了解部署说明');
+		console.log('   2. 将 dist/worker.js 部署到 Cloudflare Workers');
+		console.log('   3. 配置 KV namespace 和环境变量\n');
+	} catch (error) {
+		console.error('\n❌ 构建失败：', error);
+		process.exit(1);
+	}
 }
 
 buildRelease();

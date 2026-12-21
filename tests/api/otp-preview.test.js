@@ -90,6 +90,8 @@ describe('public OTP preview API', () => {
 		await request('digits=8');
 
 		expect(render).toHaveBeenCalledWith('94287082', {
+			appearance: null,
+			request: expect.any(Request),
 			period: 30,
 			remainingTime: 0,
 			type: 'TOTP',
@@ -141,5 +143,22 @@ describe('public OTP preview API', () => {
 				validUntil: null,
 			}),
 		);
+	});
+
+	it('returns preview tokens and validUntil for STEAM JSON preview and HTML pages', async () => {
+		const jsonRes = await request('type=STEAM&format=json&preview=1');
+		expect(jsonRes.status).toBe(200);
+		const body = await jsonRes.json();
+		expect(body.token).toMatch(/^[2-9BCDFGHJKMNPQRTVWXY]{5}$/);
+		expect(body.nextToken).toMatch(/^[2-9BCDFGHJKMNPQRTVWXY]{5}$/);
+		expect(body.followingToken).toMatch(/^[2-9BCDFGHJKMNPQRTVWXY]{5}$/);
+		expect(body.period).toBe(30);
+		expect(body.validUntil).toBeGreaterThan(body.serverTime);
+
+		const htmlRes = await request('type=STEAM');
+		expect(htmlRes.status).toBe(200);
+		const html = await htmlRes.text();
+		expect(html).toContain(body.token);
+		expect(html).toContain(body.nextToken);
 	});
 });
